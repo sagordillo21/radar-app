@@ -104,6 +104,7 @@
     <div class="hud-title">POSICIÓN PROPIA</div>
     <div id="hud-pos">LAT --.----&nbsp;&nbsp;LON --.----</div>
     <div id="hud-time" class="dim">-- : -- : --</div>
+    <div id="hud-airport" class="dim" style="margin-top:2px;">Buscando aeropuertos cercanos...</div>
   </div>
   <div class="hud-box" style="text-align:right;">
     <div class="hud-title">CONTACTOS: <span id="hud-count">0</span></div>
@@ -118,12 +119,10 @@
 </div>
 
 <div id="controls">
-  <div class="panel" id="range-panel">
+  <div class="panel" id="zoom-panel">
     <span class="dim" style="font-size:10px; padding:0 4px;">ALCANCE</span>
-    <button data-range="50">50km</button>
-    <button data-range="100">100km</button>
-    <button data-range="200">200km</button>
-    <button data-range="400">400km</button>
+    <input type="range" id="zoom-slider" min="20" max="460" value="100" style="width:120px; accent-color:#33ff66;">
+    <span id="zoom-label" style="min-width:44px; text-align:right;">100km</span>
   </div>
   <div class="panel">
     <button id="pause-btn">PAUSA</button>
@@ -140,7 +139,12 @@
   const ADSB_URL = "https://opendata.adsb.fi/api/v3/lat";
   // Proxy de respaldo por si el navegador bloquea la petición directa (CORS).
   const CORS_PROXY = "https://api.allorigins.win/raw?url=";
-  const REFRESH_MS = 15000; // frecuencia de refresco de datos (la API limita a 1 petición/seg)
+  // adsbdb.com: base pública para consultar la ruta (origen/destino) de un vuelo por su indicativo.
+  const ROUTE_URL = "https://api.adsbdb.com/v0/callsign/";
+
+  const REFRESH_MS = 4000;       // frecuencia de refresco de datos (la API limita a 1 petición/seg)
+  const FETCH_RADIUS_KM = 460;   // siempre pedimos el radio máximo; el "zoom" filtra en pantalla, sin red
+  const ZOOM_MIN_KM = 20, ZOOM_MAX_KM = 460;
 
   // Intenta la petición directa; si falla, reintenta a través del proxy de respaldo.
   function fetchWithFallback(url){
@@ -152,10 +156,40 @@
   let rangeKm = 100;
   let userLat = null, userLon = null;
   let aircraft = new Map();   // icao24 -> datos
+  let routeCache = new Map(); // callsign -> {origin, destination} | null | 'pending'
   let sweepAngle = 0;
   let paused = false;
   let selected = null;
   let lastUpdateTime = null;
+
+  // ---------- AEROPUERTOS (referencia geográfica) ----------
+  let allAirports = [];     // catálogo completo (cargado una vez desde airports.json)
+  let nearbyAirports = [];  // subconjunto cercano a la posición actual, recalculado periódicamente
+
+  function loadAirports(){
+    fetch('./airports.json').then(r=>r.json()).then(list=>{
+      allAirports = list;
+      recomputeNearbyAirports();
+    }).catch(()=>{ /* si falla, la app sigue funcionando sin esta capa */ });
+  }
+
+  function recomputeNearbyAirports(){
+    if (userLat===null || allAirports.length===0) return;
+    const found = [];
+    for (const ap of allAirports){
+      const dist = haversineKm(userLat, userLon, ap.lat, ap.lon);
+      if (dist <= FETCH_RADIUS_KM) found.push({...ap, dist, brg: bearingDeg(userLat, userLon, ap.lat, ap.lon)});
+    }
+    found.sort((a,b)=>a.dist-b.dist);
+    nearbyAirports = found;
+    const nearest = found[0];
+    const el = document.getElementById('hud-airport');
+    if (el){
+      el.textContent = nearest
+        ? `Aeropuerto más cercano: ${nearest.icao}${nearest.iata?'/'+nearest.iata:''} (${nearest.name}) — ${nearest.dist.toFixed(1)}km`
+        : 'Sin aeropuertos catalogados cerca';
+    }
+  }
 
   const canvas = document.getElementById('radar');
   const ctx = canvas.getContext('2d');
@@ -199,7 +233,7 @@
   // ---------- OBTENCIÓN DE DATOS ----------
   function fetchAircraft(){
     if (userLat===null || paused) return;
-    const radiusNm = Math.min(250, Math.round(rangeKm / 1.852)); // la API acepta hasta 250nm
+    const radiusNm = Math.min(250, Math.round(FETCH_RADIUS_KM / 1.852));
     const url = `${ADSB_URL}/${userLat}/lon/${userLon}/dist/${radiusNm}`;
 
     fetchWithFallback(url).then(r=>{
@@ -209,6 +243,7 @@
       document.getElementById('hud-error').textContent = '';
       const rows = data.ac || [];
       const seen = new Set();
+      const now = Date.now();
       rows.forEach(row=>{
         const icao24 = row.hex;
         if (!icao24) return;
@@ -216,7 +251,7 @@
         if (row.lat==null || row.lon==null) return;
 
         const dist = haversineKm(userLat, userLon, row.lat, row.lon);
-        if (dist > rangeKm) return;
+        if (dist > FETCH_RADIUS_KM) return;
         const brg = bearingDeg(userLat, userLon, row.lat, row.lon);
 
         // altitud: preferimos la geométrica (GPS), si no hay usamos la barométrica. Ya viene en pies.
@@ -227,7 +262,9 @@
         // velocidad respecto al suelo viene en nudos -> pasamos a m/s para calcular Mach
         const gsKt = row.gs;
         const velocityMs = (gsKt!=null) ? gsKt * 0.514444 : null;
-        const mach = velocityMs!=null ? velocityMs / speedOfSoundMs(Math.max(altM,0)) : null;
+        // si la API ya entrega Mach calculado con velocidad real del aire, lo preferimos (más preciso)
+        const mach = (row.mach!=null) ? row.mach
+                    : (velocityMs!=null ? velocityMs / speedOfSoundMs(Math.max(altM,0)) : null);
 
         const callsign = (row.flight||'').trim() || icao24.toUpperCase();
         const type = row.t || null;          // designador ICAO del tipo, ej. "B738"
@@ -236,8 +273,11 @@
 
         aircraft.set(icao24, {
           icao24, callsign, lat: row.lat, lon: row.lon, dist, brg, altFt,
-          mach, heading: row.track, vRate: row.baro_rate,
-          type, desc, registration
+          mach, heading: row.track||0, vRate: row.baro_rate,
+          type, desc, registration,
+          // datos para extrapolar la posición entre refrescos (radar más fluido)
+          fixLat: row.lat, fixLon: row.lon, fixTime: now,
+          speedMs: velocityMs, track: row.track||0
         });
         seen.add(icao24);
       });
@@ -248,9 +288,30 @@
       document.getElementById('hud-count').textContent = aircraft.size;
       document.getElementById('hud-update').textContent =
         'Última actualización: ' + lastUpdateTime.toLocaleTimeString();
+      recomputeNearbyAirports();
     }).catch(err=>{
       document.getElementById('hud-error').textContent = 'Error de datos: ' + err.message;
     });
+  }
+
+  // Proyecta la posición estimada de una aeronave "ahora", usando su última posición conocida,
+  // velocidad y rumbo (fórmula de punto de destino sobre la esfera terrestre). Esto hace que el
+  // radar se vea fluido entre cada refresco de datos, en vez de saltar cada REFRESH_MS.
+  function extrapolate(ac, nowMs){
+    if (ac.speedMs==null) return { lat: ac.fixLat, lon: ac.fixLon };
+    const elapsedS = (nowMs - ac.fixTime)/1000;
+    if (elapsedS <= 0) return { lat: ac.fixLat, lon: ac.fixLon };
+    const distKm = (ac.speedMs * elapsedS) / 1000;
+    const R = 6371;
+    const brgRad = toRad(ac.track||0);
+    const lat1 = toRad(ac.fixLat), lon1 = toRad(ac.fixLon);
+    const dR = distKm/R;
+    const lat2 = Math.asin(Math.sin(lat1)*Math.cos(dR) + Math.cos(lat1)*Math.sin(dR)*Math.cos(brgRad));
+    const lon2 = lon1 + Math.atan2(
+      Math.sin(brgRad)*Math.sin(dR)*Math.cos(lat1),
+      Math.cos(dR) - Math.sin(lat1)*Math.sin(lat2)
+    );
+    return { lat: toDeg(lat2), lon: toDeg(lon2) };
   }
 
   // ---------- DIBUJO ----------
@@ -321,32 +382,63 @@
     ctx.lineTo(c.x + R*Math.cos(sweepAngle), c.y + R*Math.sin(sweepAngle));
     ctx.stroke();
 
+    // aeropuertos cercanos (referencia geográfica)
+    ctx.font = '10px Share Tech Mono';
+    nearbyAirports.forEach(ap=>{
+      if (ap.dist > rangeKm) return;
+      const rr = (ap.dist/rangeKm) * R;
+      const rad = toRad(ap.brg) - Math.PI/2;
+      const x = c.x + rr*Math.cos(rad);
+      const y = c.y + rr*Math.sin(rad);
+      ctx.strokeStyle = 'rgba(255,176,0,0.65)';
+      ctx.fillStyle = 'rgba(255,176,0,0.65)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x-5,y); ctx.lineTo(x,y-5); ctx.lineTo(x+5,y); ctx.lineTo(x,y+5); ctx.closePath();
+      ctx.stroke();
+      ctx.fillText(ap.icao, x+7, y+3);
+    });
+
     // aeronaves
     ctx.font = '11px Share Tech Mono';
+    const now = Date.now();
     aircraft.forEach(ac=>{
+      // posición interpolada: más fluido que esperar al próximo refresco de datos
+      const pos = extrapolate(ac, now);
+      ac.dist = haversineKm(userLat, userLon, pos.lat, pos.lon);
+      ac.brg = bearingDeg(userLat, userLon, pos.lat, pos.lon);
+      if (ac.dist > rangeKm) { ac._sx = null; ac._sy = null; return; } // fuera del zoom actual
+
       const rr = (ac.dist/rangeKm) * R;
       const rad = toRad(ac.brg) - Math.PI/2;
       const x = c.x + rr*Math.cos(rad);
       const y = c.y + rr*Math.sin(rad);
 
       const isSel = selected===ac.icao24;
-      ctx.fillStyle = isSel ? '#ffb000' : '#33ff66';
-      ctx.strokeStyle = ctx.fillStyle;
+      ctx.strokeStyle = isSel ? '#ffb000' : '#33ff66';
+      ctx.fillStyle = ctx.strokeStyle;
 
-      // triángulo orientado al rumbo
+      // ícono de avión (vista superior, símbolo clásico de radar ATC), orientado al rumbo
       ctx.save();
       ctx.translate(x,y);
       ctx.rotate(toRad(ac.heading||0));
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(0,-6); ctx.lineTo(4,5); ctx.lineTo(-4,5); ctx.closePath();
-      ctx.fill();
+      ctx.moveTo(0,-8); ctx.lineTo(0,6);          // fuselaje
+      ctx.moveTo(-7,-1); ctx.lineTo(7,-1);         // alas principales
+      ctx.moveTo(-3.5,6); ctx.lineTo(3.5,6);       // estabilizador de cola
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0,-8,1.4,0,Math.PI*2); ctx.fill();   // punta del morro
       ctx.restore();
 
       const machTxt = ac.mach!=null ? ('M'+ac.mach.toFixed(2)) : 'M--';
       const altTxt = Math.round(ac.altFt).toLocaleString('es') + 'ft';
-      ctx.fillText(ac.callsign, x+8, y-6);
+      ctx.fillStyle = isSel ? '#ffb000' : '#33ff66';
+      ctx.fillText(ac.callsign, x+9, y-6);
       ctx.fillStyle = isSel ? '#ffb000' : 'rgba(51,255,102,0.75)';
-      ctx.fillText(machTxt+'  '+altTxt, x+8, y+7);
+      ctx.fillText(machTxt+'  '+altTxt, x+9, y+7);
 
       ac._sx = x; ac._sy = y; // guardamos posición en pantalla para detectar toques
     });
@@ -383,23 +475,50 @@
       <div class="row"><span class="lab">ALTITUD</span><span>${Math.round(ac.altFt).toLocaleString('es')} ft</span></div>
       <div class="row"><span class="lab">DISTANCIA</span><span>${ac.dist.toFixed(1)} km</span></div>
       <div class="row"><span class="lab">RUMBO</span><span>${Math.round(ac.brg)}°</span></div>
+      <div class="row"><span class="lab">RUTA</span><span id="info-route">Buscando...</span></div>
     `;
     panel.style.display = 'block';
+    lookupRoute(ac.callsign);
+  }
+
+  function lookupRoute(callsign){
+    const cs = (callsign||'').trim();
+    const routeEl = ()=>document.getElementById('info-route');
+    if (!cs){ if(routeEl()) routeEl().textContent = '--'; return; }
+
+    if (routeCache.has(cs) && routeCache.get(cs)!=='pending'){
+      const cached = routeCache.get(cs);
+      if (routeEl()) routeEl().textContent = cached || 'No disponible';
+      return;
+    }
+    routeCache.set(cs, 'pending');
+    fetchWithFallback(ROUTE_URL + encodeURIComponent(cs))
+      .then(r=>r.json())
+      .then(data=>{
+        const fr = data && data.response && data.response.flightroute;
+        let txt = null;
+        if (fr && fr.origin && fr.destination){
+          const o = fr.origin.iata_code || fr.origin.icao_code || '?';
+          const d = fr.destination.iata_code || fr.destination.icao_code || '?';
+          txt = `${o} → ${d}`;
+        }
+        routeCache.set(cs, txt);
+        if (routeEl()) routeEl().textContent = txt || 'No disponible';
+      })
+      .catch(()=>{
+        routeCache.set(cs, null);
+        if (routeEl()) routeEl().textContent = 'No disponible';
+      });
   }
   document.getElementById('info-close').addEventListener('click', ()=>{
     document.getElementById('info-panel').style.display='none';
     selected = null;
   });
 
-  document.querySelectorAll('#range-panel button').forEach(btn=>{
-    btn.addEventListener('click', ()=>{
-      rangeKm = parseInt(btn.dataset.range,10);
-      document.querySelectorAll('#range-panel button').forEach(b=>b.classList.remove('active'));
-      btn.classList.add('active');
-      fetchAircraft();
-    });
+  document.getElementById('zoom-slider').addEventListener('input', (e)=>{
+    rangeKm = parseInt(e.target.value, 10);
+    document.getElementById('zoom-label').textContent = rangeKm + 'km';
   });
-  document.querySelector('[data-range="100"]').classList.add('active');
 
   document.getElementById('pause-btn').addEventListener('click', (e)=>{
     paused = !paused;
@@ -407,7 +526,7 @@
   });
 
   document.getElementById('help-btn').addEventListener('click', ()=>{
-    alert('Radar ADS-B\n\nDatos de vuelos: adsb.fi (red comunitaria de receptores ADS-B).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo (no es velocidad real del aire), por lo que el valor en Mach es aproximado.\n\nToca un contacto para ver su información detallada.');
+    alert('Radar ADS-B\n\nDatos de vuelos: adsb.fi (red comunitaria de receptores ADS-B).\nDatos de ruta: adsbdb.com.\nAeropuertos: OurAirports (base pública).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo cuando la API no entrega Mach real, por lo que puede ser aproximada.\n\nToca un contacto para ver su información detallada. Usa el control de ALCANCE para hacer zoom.');
   });
 
   // ---------- ARRANQUE ----------
@@ -425,11 +544,13 @@
       resize();
       updateClock();
       setInterval(updateClock, 1000);
+      loadAirports();
       fetchAircraft();
       setInterval(fetchAircraft, REFRESH_MS);
       requestAnimationFrame(draw);
       navigator.geolocation.watchPosition(p=>{
         userLat = p.coords.latitude; userLon = p.coords.longitude;
+        recomputeNearbyAirports();
       }, ()=>{}, {enableHighAccuracy:false, maximumAge:60000});
     }, err=>{
       status.textContent = 'No se pudo obtener la ubicación: ' + err.message;
