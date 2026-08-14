@@ -244,6 +244,17 @@
     return 'unknown';
   }
 
+  // Dibuja el símbolo clásico de radar ATC (fuselaje + alas + cola), escalado según tamaño.
+  function drawPlaneShape(scale){
+    ctx.beginPath();
+    ctx.moveTo(0,-8*scale); ctx.lineTo(0,6*scale);                    // fuselaje
+    ctx.moveTo(-7*scale,-1*scale); ctx.lineTo(7*scale,-1*scale);      // alas principales
+    ctx.moveTo(-3.5*scale,6*scale); ctx.lineTo(3.5*scale,6*scale);    // estabilizador de cola
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0,-8*scale,1.4*scale,0,Math.PI*2); ctx.fill();            // punta del morro
+  }
+
   // Dibuja el ícono de una aeronave ya trasladada/rotada al origen (0,0), según su clase.
   function drawAircraftIcon(cls){
     ctx.lineWidth = 1.6;
@@ -260,47 +271,40 @@
       ctx.ellipse(0,0,2.6,3.2,0,0,Math.PI*2);        // cabina/cuerpo
       ctx.fill();
     } else if (cls==='light'){
-      // aeronave liviana/GA: silueta pequeña y simple
-      ctx.moveTo(0,-6); ctx.lineTo(0,5);             // fuselaje
-      ctx.moveTo(-5,-0.5); ctx.lineTo(5,-0.5);        // alas
-      ctx.moveTo(-2.5,5); ctx.lineTo(2.5,5);          // cola
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(0,-6,1.1,0,Math.PI*2); ctx.fill();
+      // aeronave liviana/GA: mismo símbolo, más chico
+      drawPlaneShape(0.75);
     } else if (cls==='heavy'){
-      // aeronave pesada: silueta más grande, alas y fuselaje más anchos, doble línea de ala
-      ctx.moveTo(0,-10); ctx.lineTo(0,8);             // fuselaje
-      ctx.moveTo(-10,-1); ctx.lineTo(10,-1);           // alas principales (más largas)
-      ctx.moveTo(-6,-4); ctx.lineTo(6,-4);             // alas secundarias/motores
-      ctx.moveTo(-5,8); ctx.lineTo(5,8);               // estabilizador de cola (más ancho)
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(0,-10,1.8,0,Math.PI*2); ctx.fill();
+      // aeronave pesada: mismo símbolo, más grande (sin alas dobles)
+      drawPlaneShape(1.35);
     } else if (cls==='drone'){
       // dron/UAV: pequeño rombo, sin alas orientadas
       ctx.moveTo(0,-5); ctx.lineTo(4,0); ctx.lineTo(0,5); ctx.lineTo(-4,0); ctx.closePath();
       ctx.stroke();
     } else {
-      // comercial / mediano / desconocido: símbolo clásico de radar ATC
-      ctx.moveTo(0,-8); ctx.lineTo(0,6);              // fuselaje
-      ctx.moveTo(-7,-1); ctx.lineTo(7,-1);             // alas principales
-      ctx.moveTo(-3.5,6); ctx.lineTo(3.5,6);           // estabilizador de cola
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(0,-8,1.4,0,Math.PI*2); ctx.fill();
+      // comercial / mediano / desconocido: símbolo clásico de radar ATC, tamaño estándar
+      drawPlaneShape(1);
     }
   }
 
   // ---------- OBTENCIÓN DE DATOS ----------
-  function fetchAircraft(){
+  function fetchAircraft(isRetry){
     if (userLat===null || paused) return;
     const radiusNm = Math.min(250, Math.round(FETCH_RADIUS_KM / 1.852));
     const url = `${ADSB_URL}/${userLat}/lon/${userLon}/dist/${radiusNm}`;
 
     fetchWithFallback(url).then(r=>{
       if(!r.ok) throw new Error('HTTP '+r.status);
-      return r.json();
-    }).then(data=>{
+      return r.text();
+    }).then(text=>{
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch(e){
+        // la respuesta llegó vacía o cortada a mitad de camino (típico del proxy de respaldo
+        // con payloads grandes). Reintentamos una sola vez de inmediato antes de mostrar error.
+        if (!isRetry){ fetchAircraft(true); return; }
+        throw new Error('respuesta incompleta del servidor');
+      }
       document.getElementById('hud-error').textContent = '';
       const rows = data.ac || [];
       const seen = new Set();
@@ -446,7 +450,8 @@
     ctx.lineTo(c.x + R*Math.cos(sweepAngle), c.y + R*Math.sin(sweepAngle));
     ctx.stroke();
 
-    // aeropuertos cercanos (referencia geográfica) — solo el símbolo; el detalle se ve al tocarlo
+    // aeropuertos cercanos (referencia geográfica) — símbolo + sigla ICAO; el detalle completo se ve al tocarlo
+    ctx.font = '10px Share Tech Mono';
     nearbyAirports.forEach(ap=>{
       if (ap.dist > rangeKm) { ap._sx=null; ap._sy=null; return; }
       const rr = (ap.dist/rangeKm) * R;
@@ -454,7 +459,8 @@
       const x = c.x + rr*Math.cos(rad);
       const y = c.y + rr*Math.sin(rad);
       const isSelAp = selectedType==='airport' && selected===ap.icao;
-      ctx.strokeStyle = isSelAp ? '#ffffff' : 'rgba(255,176,0,0.65)';
+      const apColor = isSelAp ? '#ffffff' : 'rgba(255,176,0,0.75)';
+      ctx.strokeStyle = apColor;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(x-5,y); ctx.lineTo(x,y-5); ctx.lineTo(x+5,y); ctx.lineTo(x,y+5); ctx.closePath();
@@ -462,6 +468,8 @@
       if (isSelAp){
         ctx.beginPath(); ctx.arc(x,y,10,0,Math.PI*2); ctx.stroke();
       }
+      ctx.fillStyle = apColor;
+      ctx.fillText(ap.icao, x+7, y+3);
       ap._sx = x; ap._sy = y; // posición en pantalla para detectar toques
     });
 
