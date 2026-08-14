@@ -104,7 +104,6 @@
     <div class="hud-title">POSICIÓN PROPIA</div>
     <div id="hud-pos">LAT --.----&nbsp;&nbsp;LON --.----</div>
     <div id="hud-time" class="dim">-- : -- : --</div>
-    <div id="hud-airport" class="dim" style="margin-top:2px;">Buscando aeropuertos cercanos...</div>
   </div>
   <div class="hud-box" style="text-align:right;">
     <div class="hud-title">CONTACTOS: <span id="hud-count">0</span></div>
@@ -182,13 +181,6 @@
     }
     found.sort((a,b)=>a.dist-b.dist);
     nearbyAirports = found;
-    const nearest = found[0];
-    const el = document.getElementById('hud-airport');
-    if (el){
-      el.textContent = nearest
-        ? `Aeropuerto más cercano: ${nearest.icao}${nearest.iata?'/'+nearest.iata:''} (${nearest.name}) — ${nearest.dist.toFixed(1)}km`
-        : 'Sin aeropuertos catalogados cerca';
-    }
   }
 
   const canvas = document.getElementById('radar');
@@ -230,6 +222,75 @@
     return Math.sqrt(1.4 * 287.05 * T);
   }
 
+  // ---------- CLASIFICACIÓN POR CATEGORÍA ADS-B ----------
+  // El campo "category" viene del propio transpondedor (A0-A7, B1-B7, etc). Lo agrupamos
+  // en tipos visuales: liviano, comercial/mediano, pesado, helicóptero, dron, desconocido.
+  const AIRCRAFT_STYLES = {
+    light:   { color:'#8affc2', label:'Liviano/GA' },
+    medium:  { color:'#33ff66', label:'Comercial' },
+    heavy:   { color:'#ffcc33', label:'Pesado' },
+    heli:    { color:'#33e0ff', label:'Helicóptero' },
+    drone:   { color:'#ff66ff', label:'Dron/UAV' },
+    unknown: { color:'#33ff66', label:'Sin datos' }
+  };
+
+  function classifyCategory(cat){
+    if (!cat) return 'unknown';
+    if (cat === 'A7') return 'heli';
+    if (cat === 'B6') return 'drone';
+    if (cat === 'A1' || cat === 'B1' || cat === 'B4') return 'light';
+    if (cat === 'A4' || cat === 'A5' || cat === 'A6') return 'heavy';
+    if (cat === 'A2' || cat === 'A3') return 'medium';
+    return 'unknown';
+  }
+
+  // Dibuja el ícono de una aeronave ya trasladada/rotada al origen (0,0), según su clase.
+  function drawAircraftIcon(cls){
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (cls==='heli'){
+      // helicóptero: cuerpo ovalado + rotor principal (cruz) + cola con rotor de cola
+      ctx.moveTo(0,-3); ctx.lineTo(0,7);            // cola
+      ctx.moveTo(-7,0); ctx.lineTo(7,0);             // rotor principal
+      ctx.moveTo(-1.5,-2); ctx.lineTo(1.5,-2);       // rotor (segunda pala, ligeramente girada)
+      ctx.moveTo(-2,7); ctx.lineTo(2,7);             // rotor de cola
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0,0,2.6,3.2,0,0,Math.PI*2);        // cabina/cuerpo
+      ctx.fill();
+    } else if (cls==='light'){
+      // aeronave liviana/GA: silueta pequeña y simple
+      ctx.moveTo(0,-6); ctx.lineTo(0,5);             // fuselaje
+      ctx.moveTo(-5,-0.5); ctx.lineTo(5,-0.5);        // alas
+      ctx.moveTo(-2.5,5); ctx.lineTo(2.5,5);          // cola
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0,-6,1.1,0,Math.PI*2); ctx.fill();
+    } else if (cls==='heavy'){
+      // aeronave pesada: silueta más grande, alas y fuselaje más anchos, doble línea de ala
+      ctx.moveTo(0,-10); ctx.lineTo(0,8);             // fuselaje
+      ctx.moveTo(-10,-1); ctx.lineTo(10,-1);           // alas principales (más largas)
+      ctx.moveTo(-6,-4); ctx.lineTo(6,-4);             // alas secundarias/motores
+      ctx.moveTo(-5,8); ctx.lineTo(5,8);               // estabilizador de cola (más ancho)
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0,-10,1.8,0,Math.PI*2); ctx.fill();
+    } else if (cls==='drone'){
+      // dron/UAV: pequeño rombo, sin alas orientadas
+      ctx.moveTo(0,-5); ctx.lineTo(4,0); ctx.lineTo(0,5); ctx.lineTo(-4,0); ctx.closePath();
+      ctx.stroke();
+    } else {
+      // comercial / mediano / desconocido: símbolo clásico de radar ATC
+      ctx.moveTo(0,-8); ctx.lineTo(0,6);              // fuselaje
+      ctx.moveTo(-7,-1); ctx.lineTo(7,-1);             // alas principales
+      ctx.moveTo(-3.5,6); ctx.lineTo(3.5,6);           // estabilizador de cola
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0,-8,1.4,0,Math.PI*2); ctx.fill();
+    }
+  }
+
   // ---------- OBTENCIÓN DE DATOS ----------
   function fetchAircraft(){
     if (userLat===null || paused) return;
@@ -259,12 +320,15 @@
         const altFt = (typeof altFtRaw === 'number') ? altFtRaw : 0;
         const altM = altFt * 0.3048;
 
-        // velocidad respecto al suelo viene en nudos -> pasamos a m/s para calcular Mach
-        const gsKt = row.gs;
+        // velocidad respecto al suelo (Ground Speed), tal cual la transmite el ADS-B, en nudos.
+        // La usamos también en m/s para la extrapolación de posición en pantalla (no para Mach).
+        const gsKt = (row.gs!=null) ? row.gs : null;
         const velocityMs = (gsKt!=null) ? gsKt * 0.514444 : null;
-        // si la API ya entrega Mach calculado con velocidad real del aire, lo preferimos (más preciso)
-        const mach = (row.mach!=null) ? row.mach
-                    : (velocityMs!=null ? velocityMs / speedOfSoundMs(Math.max(altM,0)) : null);
+        // Mach: SOLO si el propio avión lo transmite (mensaje BDS 4,4 de su aviónica). No lo
+        // estimamos nosotros a partir del GS, porque esa estimación no descuenta el viento y
+        // puede dar valores irreales (ej. mostrar M0.92 en un A321 con viento de cola fuerte,
+        // cuando su Mach real de crucero ronda M0.78-0.79). Si no lo transmite, queda en null.
+        const mach = (row.mach!=null) ? row.mach : null;
 
         const callsign = (row.flight||'').trim() || icao24.toUpperCase();
         const type = row.t || null;          // designador ICAO del tipo, ej. "B738"
@@ -273,8 +337,8 @@
 
         aircraft.set(icao24, {
           icao24, callsign, lat: row.lat, lon: row.lon, dist, brg, altFt,
-          mach, heading: row.track||0, vRate: row.baro_rate,
-          type, desc, registration,
+          gsKt, mach, heading: row.track||0, vRate: row.baro_rate,
+          type, desc, registration, category: row.category || null,
           // datos para extrapolar la posición entre refrescos (radar más fluido)
           fixLat: row.lat, fixLon: row.lon, fixTime: now,
           speedMs: velocityMs, track: row.track||0
@@ -382,21 +446,23 @@
     ctx.lineTo(c.x + R*Math.cos(sweepAngle), c.y + R*Math.sin(sweepAngle));
     ctx.stroke();
 
-    // aeropuertos cercanos (referencia geográfica)
-    ctx.font = '10px Share Tech Mono';
+    // aeropuertos cercanos (referencia geográfica) — solo el símbolo; el detalle se ve al tocarlo
     nearbyAirports.forEach(ap=>{
-      if (ap.dist > rangeKm) return;
+      if (ap.dist > rangeKm) { ap._sx=null; ap._sy=null; return; }
       const rr = (ap.dist/rangeKm) * R;
       const rad = toRad(ap.brg) - Math.PI/2;
       const x = c.x + rr*Math.cos(rad);
       const y = c.y + rr*Math.sin(rad);
-      ctx.strokeStyle = 'rgba(255,176,0,0.65)';
-      ctx.fillStyle = 'rgba(255,176,0,0.65)';
+      const isSelAp = selectedType==='airport' && selected===ap.icao;
+      ctx.strokeStyle = isSelAp ? '#ffffff' : 'rgba(255,176,0,0.65)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(x-5,y); ctx.lineTo(x,y-5); ctx.lineTo(x+5,y); ctx.lineTo(x,y+5); ctx.closePath();
       ctx.stroke();
-      ctx.fillText(ap.icao, x+7, y+3);
+      if (isSelAp){
+        ctx.beginPath(); ctx.arc(x,y,10,0,Math.PI*2); ctx.stroke();
+      }
+      ap._sx = x; ap._sy = y; // posición en pantalla para detectar toques
     });
 
     // aeronaves
@@ -414,31 +480,33 @@
       const x = c.x + rr*Math.cos(rad);
       const y = c.y + rr*Math.sin(rad);
 
-      const isSel = selected===ac.icao24;
-      ctx.strokeStyle = isSel ? '#ffb000' : '#33ff66';
-      ctx.fillStyle = ctx.strokeStyle;
+      const isSel = selectedType==='aircraft' && selected===ac.icao24;
+      const cls = classifyCategory(ac.category);
+      const color = AIRCRAFT_STYLES[cls].color;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
 
-      // ícono de avión (vista superior, símbolo clásico de radar ATC), orientado al rumbo
+      // ícono según categoría (liviano/comercial/pesado/helicóptero/dron), orientado al rumbo
       ctx.save();
       ctx.translate(x,y);
       ctx.rotate(toRad(ac.heading||0));
-      ctx.lineWidth = 1.6;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(0,-8); ctx.lineTo(0,6);          // fuselaje
-      ctx.moveTo(-7,-1); ctx.lineTo(7,-1);         // alas principales
-      ctx.moveTo(-3.5,6); ctx.lineTo(3.5,6);       // estabilizador de cola
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(0,-8,1.4,0,Math.PI*2); ctx.fill();   // punta del morro
+      drawAircraftIcon(cls);
       ctx.restore();
 
-      const machTxt = ac.mach!=null ? ('M'+ac.mach.toFixed(2)) : 'M--';
+      if (isSel){
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath(); ctx.arc(x,y,13,0,Math.PI*2); ctx.stroke();
+      }
+
+      const speedTxt = ac.gsKt!=null ? Math.round(ac.gsKt)+'kt' : '--kt';
+      const machSuffix = ac.mach!=null ? ('  M'+ac.mach.toFixed(2)) : ''; // solo si el avión lo transmite
       const altTxt = Math.round(ac.altFt).toLocaleString('es') + 'ft';
-      ctx.fillStyle = isSel ? '#ffb000' : '#33ff66';
+      ctx.fillStyle = color;
       ctx.fillText(ac.callsign, x+9, y-6);
-      ctx.fillStyle = isSel ? '#ffb000' : 'rgba(51,255,102,0.75)';
-      ctx.fillText(machTxt+'  '+altTxt, x+9, y+7);
+      ctx.globalAlpha = 0.75;
+      ctx.fillText(speedTxt+'  '+altTxt+machSuffix, x+9, y+7);
+      ctx.globalAlpha = 1;
 
       ac._sx = x; ac._sy = y; // guardamos posición en pantalla para detectar toques
     });
@@ -447,31 +515,58 @@
   }
 
   // ---------- INTERACCIÓN ----------
+  let selectedType = null; // 'aircraft' | 'airport'
+
   canvas.addEventListener('click', (e)=>{
     const rect = canvas.getBoundingClientRect();
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
-    let closest = null, closestD = 26;
+    let closest = null, closestType = null, closestD = 26;
     aircraft.forEach(ac=>{
       if (ac._sx==null) return;
       const d = Math.hypot(ac._sx-px, ac._sy-py);
-      if (d < closestD){ closestD = d; closest = ac; }
+      if (d < closestD){ closestD = d; closest = ac; closestType = 'aircraft'; }
     });
-    if (closest){
-      selected = closest.icao24;
+    nearbyAirports.forEach(ap=>{
+      if (ap._sx==null) return;
+      const d = Math.hypot(ap._sx-px, ap._sy-py);
+      if (d < closestD){ closestD = d; closest = ap; closestType = 'airport'; }
+    });
+    if (closest && closestType==='aircraft'){
+      selected = closest.icao24; selectedType = 'aircraft';
       showInfo(closest);
+    } else if (closest && closestType==='airport'){
+      selected = closest.icao; selectedType = 'airport';
+      showAirportInfo(closest);
     }
   });
+
+  function showAirportInfo(ap){
+    const panel = document.getElementById('info-panel');
+    document.getElementById('info-body').innerHTML = `
+      <div class="row"><span class="lab">AEROPUERTO</span><b>${ap.name}</b></div>
+      <div class="row"><span class="lab">ICAO</span><span>${ap.icao}</span></div>
+      <div class="row"><span class="lab">IATA</span><span>${ap.iata || '--'}</span></div>
+      <div class="row"><span class="lab">CIUDAD</span><span>${ap.city || '--'}</span></div>
+      <div class="row"><span class="lab">DISTANCIA</span><span>${ap.dist.toFixed(1)} km</span></div>
+      <div class="row"><span class="lab">RUMBO</span><span>${Math.round(ap.brg)}°</span></div>
+    `;
+    panel.style.display = 'block';
+  }
 
   function showInfo(ac){
     const panel = document.getElementById('info-panel');
     const tipoTxt = ac.desc || ac.type || 'Desconocido';
     const regTxt = ac.registration || '--';
+    const gsTxt = ac.gsKt!=null ? Math.round(ac.gsKt).toLocaleString('es') + ' kt' : '--';
+    const machTxt = ac.mach!=null ? ac.mach.toFixed(3) + ' Mach' : ''; // vacío si no lo transmite
     document.getElementById('info-body').innerHTML = `
       <div class="row"><span class="lab">VUELO</span><b>${ac.callsign}</b></div>
       <div class="row"><span class="lab">ICAO24</span><span>${ac.icao24.toUpperCase()}</span></div>
       <div class="row"><span class="lab">AERONAVE</span><span>${tipoTxt}</span></div>
       <div class="row"><span class="lab">MATRÍCULA</span><span>${regTxt}</span></div>
-      <div class="row"><span class="lab">VELOCIDAD</span><span>${ac.mach!=null?ac.mach.toFixed(3)+' Mach':'--'}</span></div>
+      <div class="row"><span class="lab">CATEGORÍA</span><span>${AIRCRAFT_STYLES[classifyCategory(ac.category)].label}</span></div>
+      <div class="row"><span class="lab">VEL. SUELO (GS)</span><span>${gsTxt}</span></div>
+      <div class="row"><span class="lab">MACH TRANSMITIDO</span><span>${machTxt}</span></div>
       <div class="row"><span class="lab">ALTITUD</span><span>${Math.round(ac.altFt).toLocaleString('es')} ft</span></div>
       <div class="row"><span class="lab">DISTANCIA</span><span>${ac.dist.toFixed(1)} km</span></div>
       <div class="row"><span class="lab">RUMBO</span><span>${Math.round(ac.brg)}°</span></div>
@@ -513,6 +608,7 @@
   document.getElementById('info-close').addEventListener('click', ()=>{
     document.getElementById('info-panel').style.display='none';
     selected = null;
+    selectedType = null;
   });
 
   document.getElementById('zoom-slider').addEventListener('input', (e)=>{
@@ -526,7 +622,7 @@
   });
 
   document.getElementById('help-btn').addEventListener('click', ()=>{
-    alert('Radar ADS-B\n\nDatos de vuelos: adsb.fi (red comunitaria de receptores ADS-B).\nDatos de ruta: adsbdb.com.\nAeropuertos: OurAirports (base pública).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo cuando la API no entrega Mach real, por lo que puede ser aproximada.\n\nToca un contacto para ver su información detallada. Usa el control de ALCANCE para hacer zoom.');
+    alert('Radar ADS-B\n\nDatos de vuelos: adsb.fi (red comunitaria de receptores ADS-B).\nDatos de ruta: adsbdb.com.\nAeropuertos: OurAirports (base pública).\n\nLa velocidad mostrada es la velocidad respecto al suelo (GS), tal cual la transmite el propio avión — siempre disponible. El número en Mach solo aparece cuando el avión lo transmite realmente (no todos lo hacen); si no lo transmite, ese dato queda vacío en vez de estimarlo, para no mostrar valores irreales.\n\nColores por tipo de aeronave:\n🟢 Verde: comercial/mediano\n🟡 Ámbar: pesado\n🔵 Celeste: helicóptero\n🟢 Verde claro: liviano/aviación general\n🟣 Magenta: dron/UAV\n\nToca un avión o un aeropuerto (rombo ámbar) para ver su información. Usa el control de ALCANCE para hacer zoom.');
   });
 
   // ---------- ARRANQUE ----------
