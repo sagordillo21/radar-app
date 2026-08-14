@@ -23,11 +23,11 @@ self.addEventListener('activate', (event) => {
 });
 
 // Solo se sirve desde caché el "shell" de la app (HTML/manifest/iconos).
-// Las peticiones de datos de vuelos (OpenSky/adsbdb) siempre van a la red.
+// Las peticiones de datos de vuelos (adsb.lol) siempre van directo a la red.
 self.addEventListener('fetch', (event) => {
   const url = event.request.url;
-  if (url.includes('opensky-network.org') || url.includes('adsbdb.com')) {
-    return; // dejar pasar directo a la red
+  if (url.includes('adsb.lol') || url.includes('googleapis.com') || url.includes('gstatic.com')) {
+    return; // dejar pasar directo a la red, sin pasar por el service worker
   }
   event.respondWith(
     caches.match(event.request).then((cached) => cached || fetch(event.request))
