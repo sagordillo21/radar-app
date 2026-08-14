@@ -135,10 +135,10 @@
   "use strict";
  
   // ---------- CONFIGURACIÓN ----------
-  // adsb.lol: API pública de datos ADS-B con CORS habilitado (a diferencia de OpenSky,
-  // que bloquea las peticiones directas desde el navegador). Doc: https://api.adsb.lol/docs
-  const ADSB_LOL_URL = "https://api.adsb.lol/v2/point";
-  const REFRESH_MS = 15000; // frecuencia de refresco de datos
+  // airplanes.live: API pública de datos ADS-B/MLAT sin filtrar, con CORS habilitado
+  // para uso directo desde el navegador. Doc: https://airplanes.live/api-guide/
+  const ADSB_URL = "https://api.airplanes.live/v2/point";
+  const REFRESH_MS = 15000; // frecuencia de refresco de datos (la API limita a 1 petición/seg)
  
   let rangeKm = 100;
   let userLat = null, userLon = null;
@@ -190,8 +190,8 @@
   // ---------- OBTENCIÓN DE DATOS ----------
   function fetchAircraft(){
     if (userLat===null || paused) return;
-    const radiusNm = Math.min(250, Math.round(rangeKm / 1.852)); // adsb.lol acepta hasta 250nm
-    const url = `${ADSB_LOL_URL}/${userLat}/${userLon}/${radiusNm}`;
+    const radiusNm = Math.min(250, Math.round(rangeKm / 1.852)); // la API acepta hasta 250nm
+    const url = `${ADSB_URL}/${userLat}/${userLon}/${radiusNm}`;
  
     fetch(url).then(r=>{
       if(!r.ok) throw new Error('HTTP '+r.status);
@@ -398,7 +398,7 @@
   });
  
   document.getElementById('help-btn').addEventListener('click', ()=>{
-    alert('Radar ADS-B\n\nDatos de vuelos: adsb.lol (red pública de receptores ADS-B).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo (no es velocidad real del aire), por lo que el valor en Mach es aproximado.\n\nToca un contacto para ver su información detallada.');
+    alert('Radar ADS-B\n\nDatos de vuelos: airplanes.live (red pública de receptores ADS-B/MLAT).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo (no es velocidad real del aire), por lo que el valor en Mach es aproximado.\n\nToca un contacto para ver su información detallada.');
   });
  
   // ---------- ARRANQUE ----------
