@@ -26,7 +26,7 @@
     overflow:hidden; user-select:none;
   }
   #radar { position:absolute; top:0; left:0; width:100%; height:100%; display:block; }
-
+ 
   #hud {
     position:absolute; top:0; left:0; right:0; padding:10px 14px;
     display:flex; justify-content:space-between; align-items:flex-start;
@@ -38,7 +38,7 @@
   }
   .hud-title { color:var(--verde); font-size:13px; letter-spacing:2px; margin-bottom:2px; }
   .dim { color:var(--verde-medio); }
-
+ 
   #controls {
     position:absolute; bottom:0; left:0; right:0; padding:10px 14px 14px;
     display:flex; justify-content:space-between; align-items:flex-end;
@@ -55,7 +55,7 @@
   }
   button.active { background:var(--verde); color:#000; font-weight:bold; }
   button:active { opacity:0.7; }
-
+ 
   #info-panel {
     position:absolute; bottom:60px; left:50%; transform:translateX(-50%);
     background:rgba(0,15,6,0.92); border:1px solid var(--verde);
@@ -65,7 +65,7 @@
   #info-panel .row { display:flex; justify-content:space-between; gap:16px; }
   #info-panel .lab { color:var(--verde-medio); }
   #info-panel .close { position:absolute; top:2px; right:8px; cursor:pointer; color:var(--rojo); pointer-events:auto; }
-
+ 
   #boot {
     position:absolute; inset:0; background:#000; z-index:50;
     display:flex; flex-direction:column; align-items:center; justify-content:center;
@@ -76,7 +76,7 @@
   #boot button { padding:10px 22px; font-size:13px; }
   .blink { animation: blink 1.2s infinite; }
   @keyframes blink { 50% { opacity:0.25; } }
-
+ 
   #help-btn {
     position:absolute; top:10px; right:10px; z-index:6; pointer-events:auto;
     width:26px; height:26px; border:1px solid var(--verde-medio); border-radius:50%;
@@ -86,7 +86,7 @@
 </style>
 </head>
 <body>
-
+ 
 <div id="boot">
   <h1>RADAR ADS-B</h1>
   <p>Esta app necesita tu ubicación GPS para centrar el radar, y conexión a internet
@@ -94,11 +94,11 @@
   <button id="start-btn">ACTIVAR RADAR</button>
   <p id="boot-status" class="dim"></p>
 </div>
-
+ 
 <canvas id="radar"></canvas>
-
+ 
 <div id="help-btn">?</div>
-
+ 
 <div id="hud">
   <div class="hud-box">
     <div class="hud-title">POSICIÓN PROPIA</div>
@@ -111,12 +111,12 @@
     <div id="hud-error" style="color:var(--rojo);"></div>
   </div>
 </div>
-
+ 
 <div id="info-panel">
   <span class="close" id="info-close">✕</span>
   <div id="info-body"></div>
 </div>
-
+ 
 <div id="controls">
   <div class="panel" id="range-panel">
     <span class="dim" style="font-size:10px; padding:0 4px;">ALCANCE</span>
@@ -129,31 +129,28 @@
     <button id="pause-btn">PAUSA</button>
   </div>
 </div>
-
+ 
 <script>
 (function(){
   "use strict";
-
+ 
   // ---------- CONFIGURACIÓN ----------
-  const OPEN_SKY_URL = "https://opensky-network.org/api/states/all";
-  const ADSBDB_URL = "https://api.adsbdb.com/v0/aircraft/";
-  const REFRESH_MS = 25000;      // frecuencia de refresco de datos (respeta límites de OpenSky)
-  const TYPE_LOOKUP_DELAY = 350; // ms entre consultas de tipo de aeronave (para no saturar adsbdb)
-
+  // adsb.lol: API pública de datos ADS-B con CORS habilitado (a diferencia de OpenSky,
+  // que bloquea las peticiones directas desde el navegador). Doc: https://api.adsb.lol/docs
+  const ADSB_LOL_URL = "https://api.adsb.lol/v2/point";
+  const REFRESH_MS = 15000; // frecuencia de refresco de datos
+ 
   let rangeKm = 100;
   let userLat = null, userLon = null;
   let aircraft = new Map();   // icao24 -> datos
-  let typeCache = new Map();  // icao24 -> {type, manufacturer, registration} | null
   let sweepAngle = 0;
   let paused = false;
   let selected = null;
   let lastUpdateTime = null;
-  let typeLookupQueue = [];
-  let typeLookupBusy = false;
-
+ 
   const canvas = document.getElementById('radar');
   const ctx = canvas.getContext('2d');
-
+ 
   function resize(){
     canvas.width = window.innerWidth * devicePixelRatio;
     canvas.height = window.innerHeight * devicePixelRatio;
@@ -162,18 +159,18 @@
     ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
   }
   window.addEventListener('resize', resize);
-
+ 
   // ---------- GEOMETRÍA ----------
   function toRad(d){ return d * Math.PI/180; }
   function toDeg(r){ return r * 180/Math.PI; }
-
+ 
   function haversineKm(lat1, lon1, lat2, lon2){
     const R = 6371;
     const dLat = toRad(lat2-lat1), dLon = toRad(lon2-lon1);
     const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
   }
-
+ 
   function bearingDeg(lat1, lon1, lat2, lon2){
     const y = Math.sin(toRad(lon2-lon1)) * Math.cos(toRad(lat2));
     const x = Math.cos(toRad(lat1))*Math.sin(toRad(lat2)) -
@@ -181,7 +178,7 @@
     let b = toDeg(Math.atan2(y,x));
     return (b+360)%360;
   }
-
+ 
   // Velocidad del sonido según modelo ISA simplificado (según altitud en metros)
   function speedOfSoundMs(altM){
     let T; // temperatura en Kelvin
@@ -189,93 +186,76 @@
     else T = 216.65; // estratosfera baja, aprox constante
     return Math.sqrt(1.4 * 287.05 * T);
   }
-
+ 
   // ---------- OBTENCIÓN DE DATOS ----------
   function fetchAircraft(){
     if (userLat===null || paused) return;
-    const dLat = rangeKm/111;
-    const dLon = rangeKm/(111*Math.cos(toRad(userLat)) || 1);
-    const lamin = userLat-dLat, lamax = userLat+dLat;
-    const lomin = userLon-dLon, lomax = userLon+dLon;
-    const url = `${OPEN_SKY_URL}?lamin=${lamin}&lomin=${lomin}&lamax=${lamax}&lomax=${lomax}`;
-
+    const radiusNm = Math.min(250, Math.round(rangeKm / 1.852)); // adsb.lol acepta hasta 250nm
+    const url = `${ADSB_LOL_URL}/${userLat}/${userLon}/${radiusNm}`;
+ 
     fetch(url).then(r=>{
       if(!r.ok) throw new Error('HTTP '+r.status);
       return r.json();
     }).then(data=>{
       document.getElementById('hud-error').textContent = '';
-      const rows = data.states || [];
+      const rows = data.ac || [];
       const seen = new Set();
       rows.forEach(row=>{
-        const [icao24, callsignRaw, , , , lon, lat, baroAlt, onGround, velocity, , , , geoAlt] = row;
-        if (onGround) return;
-        if (lat==null || lon==null) return;
-        const dist = haversineKm(userLat, userLon, lat, lon);
+        const icao24 = row.hex;
+        if (!icao24) return;
+        if (row.alt_baro === 'ground') return; // en tierra, no interesa en el radar
+        if (row.lat==null || row.lon==null) return;
+ 
+        const dist = haversineKm(userLat, userLon, row.lat, row.lon);
         if (dist > rangeKm) return;
-        const brg = bearingDeg(userLat, userLon, lat, lon);
-        const altM = (geoAlt!=null ? geoAlt : baroAlt) || 0;
-        const altFt = altM * 3.28084;
-        const mach = velocity!=null ? velocity / speedOfSoundMs(Math.max(altM,0)) : null;
-        const callsign = (callsignRaw||'').trim() || icao24.toUpperCase();
-
+        const brg = bearingDeg(userLat, userLon, row.lat, row.lon);
+ 
+        // altitud: preferimos la geométrica (GPS), si no hay usamos la barométrica. Ya viene en pies.
+        const altFtRaw = (row.alt_geom!=null ? row.alt_geom : row.alt_baro);
+        const altFt = (typeof altFtRaw === 'number') ? altFtRaw : 0;
+        const altM = altFt * 0.3048;
+ 
+        // velocidad respecto al suelo viene en nudos -> pasamos a m/s para calcular Mach
+        const gsKt = row.gs;
+        const velocityMs = (gsKt!=null) ? gsKt * 0.514444 : null;
+        const mach = velocityMs!=null ? velocityMs / speedOfSoundMs(Math.max(altM,0)) : null;
+ 
+        const callsign = (row.flight||'').trim() || icao24.toUpperCase();
+        const type = row.t || null;          // designador ICAO del tipo, ej. "B738"
+        const desc = row.desc || null;        // descripción larga si está disponible
+        const registration = row.r || null;
+ 
         aircraft.set(icao24, {
-          icao24, callsign, lat, lon, dist, brg, altFt,
-          mach, heading: row[10], vRate: row[11]
+          icao24, callsign, lat: row.lat, lon: row.lon, dist, brg, altFt,
+          mach, heading: row.track, vRate: row.baro_rate,
+          type, desc, registration
         });
         seen.add(icao24);
-
-        if (!typeCache.has(icao24)){
-          typeCache.set(icao24, 'pending');
-          typeLookupQueue.push(icao24);
-        }
       });
       // limpiar aeronaves que ya no aparecen
       [...aircraft.keys()].forEach(k=>{ if(!seen.has(k)) aircraft.delete(k); });
-
+ 
       lastUpdateTime = new Date();
       document.getElementById('hud-count').textContent = aircraft.size;
       document.getElementById('hud-update').textContent =
         'Última actualización: ' + lastUpdateTime.toLocaleTimeString();
-      processTypeQueue();
     }).catch(err=>{
       document.getElementById('hud-error').textContent = 'Error de datos: ' + err.message;
     });
   }
-
-  function processTypeQueue(){
-    if (typeLookupBusy || typeLookupQueue.length===0) return;
-    typeLookupBusy = true;
-    const icao24 = typeLookupQueue.shift();
-    fetch(ADSBDB_URL + icao24).then(r=>r.json()).then(data=>{
-      const info = data && data.response && data.response.aircraft;
-      if (info){
-        typeCache.set(icao24, {
-          type: info.type || null,
-          manufacturer: info.manufacturer || null,
-          registration: info.registration || null
-        });
-      } else {
-        typeCache.set(icao24, null);
-      }
-    }).catch(()=>{ typeCache.set(icao24, null); })
-    .finally(()=>{
-      typeLookupBusy = false;
-      setTimeout(processTypeQueue, TYPE_LOOKUP_DELAY);
-    });
-  }
-
+ 
   // ---------- DIBUJO ----------
   function center(){ return { x: window.innerWidth/2, y: window.innerHeight/2 }; }
   function radiusPx(){ return Math.min(window.innerWidth, window.innerHeight)/2 - 40; }
-
+ 
   function draw(){
     const w = window.innerWidth, h = window.innerHeight;
     const c = center(), R = radiusPx();
-
+ 
     // efecto fósforo: no borra del todo, deja estela
     ctx.fillStyle = 'rgba(0,0,0,0.28)';
     ctx.fillRect(0,0,w,h);
-
+ 
     // anillos concéntricos
     ctx.strokeStyle = 'rgba(51,255,102,0.28)';
     ctx.lineWidth = 1;
@@ -295,7 +275,7 @@
     ctx.moveTo(c.x-R, c.y); ctx.lineTo(c.x+R, c.y);
     ctx.moveTo(c.x, c.y-R); ctx.lineTo(c.x, c.y+R);
     ctx.stroke();
-
+ 
     // marcas cardinales
     ctx.fillStyle = 'rgba(51,255,102,0.8)';
     ctx.font = 'bold 12px Share Tech Mono';
@@ -305,11 +285,11 @@
     ctx.fillText('E', c.x+R+12, c.y+4);
     ctx.fillText('O', c.x-R-12, c.y+4);
     ctx.textAlign = 'left';
-
+ 
     // punto propio
     ctx.fillStyle = '#33ff66';
     ctx.beginPath(); ctx.arc(c.x,c.y,3,0,Math.PI*2); ctx.fill();
-
+ 
     // barrido
     if (!paused){
       sweepAngle += 0.018;
@@ -331,7 +311,7 @@
     ctx.moveTo(c.x,c.y);
     ctx.lineTo(c.x + R*Math.cos(sweepAngle), c.y + R*Math.sin(sweepAngle));
     ctx.stroke();
-
+ 
     // aeronaves
     ctx.font = '11px Share Tech Mono';
     aircraft.forEach(ac=>{
@@ -339,11 +319,11 @@
       const rad = toRad(ac.brg) - Math.PI/2;
       const x = c.x + rr*Math.cos(rad);
       const y = c.y + rr*Math.sin(rad);
-
+ 
       const isSel = selected===ac.icao24;
       ctx.fillStyle = isSel ? '#ffb000' : '#33ff66';
       ctx.strokeStyle = ctx.fillStyle;
-
+ 
       // triángulo orientado al rumbo
       ctx.save();
       ctx.translate(x,y);
@@ -352,19 +332,19 @@
       ctx.moveTo(0,-6); ctx.lineTo(4,5); ctx.lineTo(-4,5); ctx.closePath();
       ctx.fill();
       ctx.restore();
-
+ 
       const machTxt = ac.mach!=null ? ('M'+ac.mach.toFixed(2)) : 'M--';
       const altTxt = Math.round(ac.altFt).toLocaleString('es') + 'ft';
       ctx.fillText(ac.callsign, x+8, y-6);
       ctx.fillStyle = isSel ? '#ffb000' : 'rgba(51,255,102,0.75)';
       ctx.fillText(machTxt+'  '+altTxt, x+8, y+7);
-
+ 
       ac._sx = x; ac._sy = y; // guardamos posición en pantalla para detectar toques
     });
-
+ 
     requestAnimationFrame(draw);
   }
-
+ 
   // ---------- INTERACCIÓN ----------
   canvas.addEventListener('click', (e)=>{
     const rect = canvas.getBoundingClientRect();
@@ -380,18 +360,15 @@
       showInfo(closest);
     }
   });
-
+ 
   function showInfo(ac){
-    const info = typeCache.get(ac.icao24);
     const panel = document.getElementById('info-panel');
-    const tipoTxt = (info && info!=='pending' && info.type) ? info.type : 'Desconocido';
-    const fabTxt = (info && info!=='pending' && info.manufacturer) ? info.manufacturer : '--';
-    const regTxt = (info && info!=='pending' && info.registration) ? info.registration : '--';
+    const tipoTxt = ac.desc || ac.type || 'Desconocido';
+    const regTxt = ac.registration || '--';
     document.getElementById('info-body').innerHTML = `
       <div class="row"><span class="lab">VUELO</span><b>${ac.callsign}</b></div>
       <div class="row"><span class="lab">ICAO24</span><span>${ac.icao24.toUpperCase()}</span></div>
       <div class="row"><span class="lab">AERONAVE</span><span>${tipoTxt}</span></div>
-      <div class="row"><span class="lab">FABRICANTE</span><span>${fabTxt}</span></div>
       <div class="row"><span class="lab">MATRÍCULA</span><span>${regTxt}</span></div>
       <div class="row"><span class="lab">VELOCIDAD</span><span>${ac.mach!=null?ac.mach.toFixed(3)+' Mach':'--'}</span></div>
       <div class="row"><span class="lab">ALTITUD</span><span>${Math.round(ac.altFt).toLocaleString('es')} ft</span></div>
@@ -404,7 +381,7 @@
     document.getElementById('info-panel').style.display='none';
     selected = null;
   });
-
+ 
   document.querySelectorAll('#range-panel button').forEach(btn=>{
     btn.addEventListener('click', ()=>{
       rangeKm = parseInt(btn.dataset.range,10);
@@ -414,16 +391,16 @@
     });
   });
   document.querySelector('[data-range="100"]').classList.add('active');
-
+ 
   document.getElementById('pause-btn').addEventListener('click', (e)=>{
     paused = !paused;
     e.target.textContent = paused ? 'REANUDAR' : 'PAUSA';
   });
-
+ 
   document.getElementById('help-btn').addEventListener('click', ()=>{
-    alert('Radar ADS-B\n\nDatos de posición: OpenSky Network (públicos).\nDatos de tipo de aeronave: adsbdb.com (públicos).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo (no es velocidad real del aire), por lo que el valor en Mach es aproximado.\n\nToca un contacto para ver su información detallada.');
+    alert('Radar ADS-B\n\nDatos de vuelos: adsb.lol (red pública de receptores ADS-B).\n\nLa velocidad se calcula a partir de la velocidad respecto al suelo (no es velocidad real del aire), por lo que el valor en Mach es aproximado.\n\nToca un contacto para ver su información detallada.');
   });
-
+ 
   // ---------- ARRANQUE ----------
   document.getElementById('start-btn').addEventListener('click', ()=>{
     const status = document.getElementById('boot-status');
@@ -449,7 +426,7 @@
       status.textContent = 'No se pudo obtener la ubicación: ' + err.message;
     }, { enableHighAccuracy:true, timeout:15000 });
   });
-
+ 
   function updateClock(){
     document.getElementById('hud-time').textContent = new Date().toLocaleTimeString();
     if (userLat!=null){
@@ -457,9 +434,9 @@
         'LAT '+userLat.toFixed(4)+'   LON '+userLon.toFixed(4);
     }
   }
-
+ 
   resize();
-
+ 
   // registrar service worker para instalación como app
   if ('serviceWorker' in navigator){
     window.addEventListener('load', ()=>{
@@ -470,3 +447,4 @@
 </script>
 </body>
 </html>
+ 
