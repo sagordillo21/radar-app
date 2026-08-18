@@ -310,6 +310,7 @@
       const seen = new Set();
       const now = Date.now();
       rows.forEach(row=>{
+       try{
         const icao24 = row.hex;
         if (!icao24) return;
         if (row.alt_baro === 'ground') return; // en tierra, no interesa en el radar
@@ -348,6 +349,7 @@
           speedMs: velocityMs, track: row.track||0
         });
         seen.add(icao24);
+       } catch(e){ /* dato corrupto puntual: se ignora esta aeronave, seguimos con las demás */ }
       });
       // limpiar aeronaves que ya no aparecen
       [...aircraft.keys()].forEach(k=>{ if(!seen.has(k)) aircraft.delete(k); });
@@ -387,6 +389,10 @@
   function radiusPx(){ return Math.min(window.innerWidth, window.innerHeight)/2 - 40; }
 
   function draw(){
+    // Todo el dibujo va dentro de try/finally: si algo falla adentro (ej. un dato
+    // corrupto puntual), igual seguimos pidiendo el próximo cuadro. Antes, un error acá
+    // congelaba el radar para siempre, porque nunca se volvía a llamar a requestAnimationFrame.
+    try{
     const w = window.innerWidth, h = window.innerHeight;
     const c = center(), R = radiusPx();
 
@@ -519,7 +525,11 @@
       ac._sx = x; ac._sy = y; // guardamos posición en pantalla para detectar toques
     });
 
-    requestAnimationFrame(draw);
+    } catch(err){
+      console.error('Error dibujando el radar (se ignora este cuadro):', err);
+    } finally {
+      requestAnimationFrame(draw);
+    }
   }
 
   // ---------- INTERACCIÓN ----------
